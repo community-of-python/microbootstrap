@@ -325,3 +325,47 @@ def test_fastapi_custom_server_error_handler_keeps_ownership(key: int | type[Exc
     assert response.status_code == http.HTTPStatus.SERVICE_UNAVAILABLE
     assert response.json() == {"detail": "owned"}
     assert response.headers["x-owner"] == "application"
+
+
+def _respond_with_owned_server_error(
+    _request: litestar.Request[typing.Any, typing.Any, typing.Any], _exc: Exception
+) -> litestar.Response[typing.Any]:
+    return litestar.Response({"owner": "application"}, status_code=http.HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+@pytest.mark.parametrize("level", ["application", "route"])
+def test_litestar_server_error_handler_owns_only_server_errors(level: str) -> None:
+    handlers: typing.Final[ExceptionHandlersMap] = {
+        http.HTTPStatus.INTERNAL_SERVER_ERROR: _respond_with_owned_server_error
+    }
+
+    @litestar.get(
+        "/items",
+        sync_to_thread=False,
+        raises=[litestar.exceptions.NotFoundException, litestar.exceptions.InternalServerException],
+        exception_handlers=handlers if level == "route" else None,
+    )
+    def get_items(limit: int) -> int:
+        if limit == 0:
+            raise litestar.exceptions.NotFoundException("missing")
+        if limit < 0:
+            raise RuntimeError("private diagnostic")
+        return limit
+
+    application: typing.Final = (
+        LitestarBootstrapper(LitestarSettings(service_debug=False, api_metadata_enabled=True))
+        .configure_application(
+            LitestarConfig(route_handlers=[get_items], exception_handlers=handlers if level == "application" else {})
+        )
+        .bootstrap()
+    )
+    responses: typing.Final = application.openapi_schema.to_schema()["paths"]["/items"]["get"]["responses"]
+    for status_code in ("400", "404"):
+        assert "title" in responses[status_code]["content"]["application/json"]["schema"]["required"]
+    assert "title" not in responses["500"]["content"]["application/json"]["schema"]["required"]
+    with LitestarTestClient(application, raise_server_exceptions=False) as client:
+        assert client.get("/items?limit=0").json()["title"] == "Not Found"
+        assert client.get("/items?limit=invalid").json()["title"] == "Bad Request"
+        server_error: typing.Final = client.get("/items?limit=-1")
+    assert server_error.status_code == http.HTTPStatus.INTERNAL_SERVER_ERROR
+    assert server_error.json() == {"owner": "application"}

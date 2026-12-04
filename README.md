@@ -754,7 +754,9 @@ app = FastApiBootstrapper(FastApiSettings(api_metadata_enabled=True)).bootstrap(
 Default HTTP errors receive the HTTP status phrase as `title`, alongside the
 framework's existing fields, status and headers. Generated validation schemas
 and examples reflect that response. Application, router and route exception
-handlers retain ownership of their payloads and schemas. Debug tracebacks retain
+handlers retain ownership of the payloads and schemas of the status codes they
+handle: a status 500 handler keeps handling unexpected exceptions and does not
+block titles on client error schemas. Debug tracebacks retain
 the framework's native behavior. Error titles also work with Swagger disabled.
 This setting does not document authentication, change successful responses or
 certify compliance with an API standard.
