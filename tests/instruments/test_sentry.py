@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient as FastAPITestClient
 from litestar.testing import TestClient as LitestarTestClient
 from opentelemetry import baggage
 from opentelemetry.context import Context, attach, detach
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from microbootstrap import opentelemetry_baggage_scope
 from microbootstrap.bootstrappers.fastapi import FastApiLoggingInstrument
@@ -548,3 +549,17 @@ def test_sentry_captures_structlog_logs(  # noqa: PLR0913
     assert capture_mock.mock_calls
     if service_debug:
         assert bool(capture_mock.mock_calls[0].args[0].get("exception")) == is_exception
+
+
+def test_sentry_keeps_custom_logging_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    faker: faker.Faker,
+    minimal_sentry_config: SentryConfig,
+) -> None:
+    monkeypatch.setattr("sentry_sdk.Scope.capture_event", capture_mock := mock.Mock())
+    minimal_sentry_config.sentry_integrations = [LoggingIntegration(event_level=None)]
+    SentryInstrument(minimal_sentry_config).bootstrap()
+
+    logging.getLogger(__name__).error(faker.pystr())
+
+    assert not capture_mock.mock_calls

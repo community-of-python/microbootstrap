@@ -397,12 +397,12 @@ class TestFastMcpHttpOpentelemetry:
         monkeypatch.setattr(opentelemetry_instrument, "entry_points", mock.Mock(return_value=[starlette_entry_point]))
         try:
             application: typing.Final = build_fastmcp_application_with_opentelemetry()
-            assert StarletteInstrumentor().is_instrumented_by_opentelemetry
+            assert StarletteInstrumentor().is_instrumented_by_opentelemetry  # type: ignore[no-untyped-call]
 
             http_application: typing.Final = application.http_app()
             TestClient(http_application).get("/health/")
         finally:
-            StarletteInstrumentor().uninstrument()
+            StarletteInstrumentor().uninstrument()  # type: ignore[no-untyped-call]
 
         assert count_opentelemetry_middlewares(http_application) == 1
         assert getattr(http_application, "_is_instrumented_by_opentelemetry", False)
@@ -430,7 +430,7 @@ class TestFastMcpHttpOpentelemetry:
 
     def test_instrumentors_are_applied_and_torn_down(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("opentelemetry.sdk.trace.TracerProvider.shutdown", mock.Mock())
-        httpx_instrumentor: typing.Final = HTTPXClientInstrumentor()
+        httpx_instrumentor: typing.Final = HTTPXClientInstrumentor()  # type: ignore[no-untyped-call]
         bootstrapper: typing.Final = FastMcpBootstrapper(FastMcpSettings(service_debug=False)).configure_instrument(
             OpentelemetryConfig(
                 opentelemetry_log_traces=True,

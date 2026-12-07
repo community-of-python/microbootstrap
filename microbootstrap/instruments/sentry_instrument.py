@@ -1,6 +1,7 @@
 from __future__ import annotations
 import contextlib
 import functools
+import logging
 import typing
 import urllib.parse
 from collections.abc import Mapping
@@ -11,6 +12,7 @@ import sentry_sdk
 from opentelemetry import baggage
 from sentry_sdk import _types as sentry_types
 from sentry_sdk.integrations import Integration
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from microbootstrap.instruments.base import BaseInstrumentConfig, Instrument
 
@@ -206,6 +208,16 @@ class SentryInstrument(Instrument[SentryConfig]):
             )
             else None
         )
+        # sentry-sdk 3 no longer sends error logs as events by default; keep the 2.x behavior.
+        error_logs_integration: typing.Final = (
+            LoggingIntegration(event_level=logging.ERROR)
+            if self.instrument_config.sentry_additional_params.get("default_integrations", True)
+            and not any(
+                isinstance(integration, LoggingIntegration)
+                for integration in self.instrument_config.sentry_integrations
+            )
+            else None
+        )
         sentry_sdk.init(
             dsn=self.instrument_config.sentry_dsn,
             sample_rate=self.instrument_config.sentry_sample_rate,
@@ -236,6 +248,7 @@ class SentryInstrument(Instrument[SentryConfig]):
             integrations=[
                 *self.instrument_config.sentry_integrations,
                 *([baggage_integration] if baggage_integration else []),
+                *([error_logs_integration] if error_logs_integration else []),
             ],
             **self.instrument_config.sentry_additional_params,
         )
