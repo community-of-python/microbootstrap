@@ -12,13 +12,12 @@ from litestar.config.cors import CORSConfig as LitestarCorsConfig
 from litestar.contrib.prometheus import PrometheusConfig, PrometheusController
 from litestar.exceptions import HTTPException
 from litestar.exceptions.responses import create_debug_response, create_exception_response
-from litestar.middleware import ASGIMiddleware
 from litestar.openapi.plugins import SwaggerRenderPlugin
 from litestar.plugins.opentelemetry import OpenTelemetryConfig as LitestarOpentelemetryConfig
 from litestar.plugins.opentelemetry import OpenTelemetryPlugin
 from litestar.routes import HTTPRoute
+from litestar.utils import normalize_path
 from litestar_offline_docs import generate_static_files_config
-from opentelemetry import trace
 from sentry_sdk.integrations.litestar import LitestarIntegration
 
 from microbootstrap.bootstrappers.base import ApplicationBootstrapper
@@ -77,7 +76,7 @@ class AcceptVersionedOperation(openapi.spec.Operation):
 
 if typing.TYPE_CHECKING:
     from litestar.config.app import AppConfig
-    from litestar.types import ASGIApp, Receive, Scope, Send
+    from litestar.types import Scope
 
 
 class LitestarBootstrapper(
@@ -385,7 +384,9 @@ def build_litestar_route_details_from_scope(
         A tuple of the span name and a dict of attrs.
 
     """
-    path_template: typing.Final = scope.get("path_template")
+    path_template = scope.get("path_template")
+    if path_template is None:
+        path_template = resolve_litestar_path_template(scope)
     method: typing.Final = str(scope.get("method", "HTTP")).strip()
     # Unmatched paths get only the method and no `http.route`: a raw path would let scanners explode span cardinality
     if path_template is None:
@@ -396,25 +397,29 @@ def build_litestar_route_details_from_scope(
     }
 
 
-class LitestarOpentelemetryRouteMiddleware(ASGIMiddleware):
-    # `OpenTelemetryPlugin` wraps the whole application, so its span is created before routing with the raw path.
-    # This middleware runs inside the route handler stack, where `path_template` is known, and renames the span.
-    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-        server_span: typing.Final = trace.get_current_span()
-        if server_span.is_recording():
-            span_name, attributes = build_litestar_route_details_from_scope(scope)
-            server_span.update_name(span_name)
-            server_span.set_attributes(attributes)
-        await next_app(scope, receive, send)
+def resolve_litestar_path_template(scope: Scope) -> str | None:
+    # `OpenTelemetryPlugin` starts the span before routing, and the HTTP server metrics take their attributes
+    # at span start, so the template is looked up here the same way `ASGIRouter.__call__` does it.
+    application: typing.Final = scope.get("litestar_app")
+    if application is None:
+        return None
+    path = scope.get("path", "")
+    if root_path := scope.get("root_path", ""):
+        path = path.split(root_path, maxsplit=1)[-1]
+    try:
+        *_, path_template = application.asgi_router.handle_routing(
+            path=normalize_path(path), method=scope.get("method")
+        )
+    except Exception:  # noqa: BLE001
+        # 404/405, and a change of the router internals, fall back to a method-only span instead of failing requests
+        return None
+    return path_template
 
 
 @LitestarBootstrapper.use_instrument()
 class LitestarOpentelemetryInstrument(opentelemetry_instrument.OpentelemetryInstrument):
     def bootstrap_before(self) -> dict[str, typing.Any]:
-        return {
-            "plugins": [OpenTelemetryPlugin(self.build_litestar_opentelemetry_config())],
-            "middleware": [LitestarOpentelemetryRouteMiddleware()],
-        }
+        return {"plugins": [OpenTelemetryPlugin(self.build_litestar_opentelemetry_config())]}
 
     def build_litestar_opentelemetry_config(self) -> LitestarOpentelemetryConfig:
         # `exclude` bypasses the plugin middleware for the configured paths; the plugin itself still honors

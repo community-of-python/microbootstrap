@@ -1,13 +1,16 @@
+import dataclasses
 import typing
-from unittest.mock import patch
 
 import litestar
 import pytest
 from litestar.config.app import AppConfig
 from litestar.plugins import InitPluginProtocol
 from litestar.plugins.opentelemetry import OpenTelemetryPlugin
-from litestar.status_codes import HTTP_200_OK, HTTP_404_NOT_FOUND
+from litestar.status_codes import HTTP_200_OK, HTTP_201_CREATED, HTTP_404_NOT_FOUND, HTTP_405_METHOD_NOT_ALLOWED
 from litestar.testing import TestClient
+from opentelemetry.instrumentation._semconv import _OpenTelemetrySemanticConventionStability
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -17,7 +20,6 @@ from microbootstrap import LitestarSettings
 from microbootstrap.bootstrappers.litestar import (
     LitestarBootstrapper,
     LitestarOpentelemetryInstrument,
-    LitestarOpentelemetryRouteMiddleware,
     build_litestar_route_details_from_scope,
 )
 from microbootstrap.config.litestar import LitestarConfig
@@ -128,7 +130,7 @@ def test_litestar_opentelemetry_instrument_uses_litestar_plugin(
 
     bootstrap_result: typing.Final = opentelemetry_instrument.bootstrap_before()
 
-    assert [type(middleware) for middleware in bootstrap_result["middleware"]] == [LitestarOpentelemetryRouteMiddleware]
+    assert "middleware" not in bootstrap_result
     assert len(bootstrap_result["plugins"]) == 1
     plugin: typing.Final = bootstrap_result["plugins"][0]
     assert isinstance(plugin, OpenTelemetryPlugin)
@@ -154,17 +156,18 @@ def test_litestar_opentelemetry_instrument_passes_no_exclusions_when_nothing_is_
 
 
 @pytest.mark.parametrize(
-    ("path", "expected_span_name", "expected_path_template"),
+    ("path", "expected_span_name", "expected_route"),
     [
         ("/users/123", "GET /users/{user_id}", "/users/{user_id}"),
-        ("/users/", "GET /users/", "/users"),
+        ("/users/", "GET /users", "/users"),
         ("/", "GET /", "/"),
     ],
 )
 def test_litestar_opentelemetry_integration_with_path_templates(
     path: str,
     expected_span_name: str,
-    expected_path_template: str,
+    expected_route: str,
+    span_exporter: InMemorySpanExporter,
     minimal_opentelemetry_config: OpentelemetryConfig,
 ) -> None:
     @litestar.get("/users/{user_id:int}")
@@ -179,21 +182,97 @@ def test_litestar_opentelemetry_integration_with_path_templates(
     async def root() -> dict[str, str]:
         return {"message": "root"}
 
-    with patch("microbootstrap.bootstrappers.litestar.build_litestar_route_details_from_scope") as mock_function:
-        mock_function.return_value = (expected_span_name, {"http.route": path})
+    application: typing.Final = (
+        LitestarBootstrapper(LitestarSettings())
+        .configure_instrument(minimal_opentelemetry_config)
+        .configure_application(LitestarConfig(route_handlers=[get_user, list_users, root]))
+        .bootstrap()
+    )
 
-        application: typing.Final = (
-            LitestarBootstrapper(LitestarSettings())
-            .configure_instrument(minimal_opentelemetry_config)
-            .configure_application(LitestarConfig(route_handlers=[get_user, list_users, root]))
-            .bootstrap()
-        )
+    with TestClient(app=application) as client:
+        assert client.get(path).status_code == HTTP_200_OK
 
-        with TestClient(app=application) as client:
-            response: typing.Final = client.get(path)
-        assert response.status_code == HTTP_200_OK
-        assert mock_function.called
-        assert mock_function.call_args_list[0].args[0].get("path_template") == expected_path_template
+    server_spans: typing.Final = [span for span in span_exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
+    assert [span.name for span in server_spans] == [expected_span_name]
+    assert server_spans[0].attributes is not None
+    assert server_spans[0].attributes["http.route"] == expected_route
+
+
+def test_litestar_opentelemetry_resolves_path_template_under_root_path(
+    span_exporter: InMemorySpanExporter,
+    minimal_opentelemetry_config: OpentelemetryConfig,
+) -> None:
+    @litestar.get("/users/{user_id:int}")
+    async def get_user(user_id: int) -> dict[str, int]:
+        return {"user_id": user_id}
+
+    application: typing.Final = (
+        LitestarBootstrapper(LitestarSettings())
+        .configure_instrument(minimal_opentelemetry_config)
+        .configure_application(LitestarConfig(route_handlers=[get_user]))
+        .bootstrap()
+    )
+
+    with TestClient(app=application, root_path="/api") as client:
+        assert client.get("/api/users/123").status_code == HTTP_200_OK
+
+    assert server_span_names(span_exporter) == ["GET /users/{user_id}"]
+
+
+def test_litestar_opentelemetry_http_metrics_use_path_template(
+    monkeypatch: pytest.MonkeyPatch,
+    minimal_opentelemetry_config: OpentelemetryConfig,
+) -> None:
+    # Only the stable HTTP semantic conventions put `http.route` into the duration metric
+    monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "http")
+    monkeypatch.setattr(_OpenTelemetrySemanticConventionStability, "_initialized", False)
+    monkeypatch.setattr(_OpenTelemetrySemanticConventionStability, "_OTEL_SEMCONV_STABILITY_SIGNAL_MAPPING", {})
+
+    @litestar.get("/users/{user_id:int}")
+    async def get_user(user_id: int) -> dict[str, int]:
+        return {"user_id": user_id}
+
+    @litestar.post("/users/{user_id:int}")
+    async def update_user(user_id: int) -> dict[str, int]:
+        return {"user_id": user_id}
+
+    # The HTTP server metrics take their attributes when the span starts, before routing, so the route
+    # template has to be resolved by the extractor itself, not by renaming the span later
+    metric_reader: typing.Final = InMemoryMetricReader()
+    opentelemetry_instrument: typing.Final = LitestarOpentelemetryInstrument(minimal_opentelemetry_config)
+    opentelemetry_instrument.bootstrap()
+    opentelemetry_config: typing.Final = dataclasses.replace(
+        opentelemetry_instrument.build_litestar_opentelemetry_config(),
+        meter_provider=MeterProvider(metric_readers=[metric_reader]),
+    )
+    application: typing.Final = litestar.Litestar(
+        route_handlers=[get_user, update_user], plugins=[OpenTelemetryPlugin(opentelemetry_config)]
+    )
+
+    with TestClient(app=application) as client:
+        assert client.get("/users/1").status_code == HTTP_200_OK
+        assert client.post("/users/2").status_code == HTTP_201_CREATED
+        assert client.delete("/users/3").status_code == HTTP_405_METHOD_NOT_ALLOWED
+        assert client.get("/missing/4").status_code == HTTP_404_NOT_FOUND
+
+    metrics_data: typing.Final = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    data_points: typing.Final = [
+        data_point
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == "http.server.request.duration"
+        for data_point in metric.data.data_points
+    ]
+    attributes: typing.Final = [data_point.attributes or {} for data_point in data_points]
+    routes: typing.Final = {
+        (point_attributes.get("http.request.method"), point_attributes.get("http.route"))
+        for point_attributes in attributes
+    }
+    assert routes == {("GET", "/users/{user_id}"), ("POST", "/users/{user_id}"), ("DELETE", None), ("GET", None)}
+    raw_paths: typing.Final = {"/users/1", "/users/2", "/users/3", "/missing/4"}
+    assert not any(raw_paths & {str(value) for value in point_attributes.values()} for point_attributes in attributes)
 
 
 def test_litestar_opentelemetry_server_spans_use_path_template(
@@ -215,16 +294,19 @@ def test_litestar_opentelemetry_server_spans_use_path_template(
         assert client.get("/users/123").status_code == HTTP_200_OK
 
         assert client.get("/missing").status_code == HTTP_404_NOT_FOUND
+        assert client.post("/users/123").status_code == HTTP_405_METHOD_NOT_ALLOWED
 
     server_spans: typing.Final = [span for span in span_exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
     # An unmatched path keeps the method-only name without `http.route`, so a 404 scan yields one span name
-    assert [span.name for span in server_spans] == ["GET /users/{user_id}", "GET"]
+    assert [span.name for span in server_spans] == ["GET /users/{user_id}", "GET", "POST"]
     assert server_spans[0].attributes is not None
     assert server_spans[0].attributes["http.route"] == "/users/{user_id}"
     assert server_spans[0].attributes["http.status_code"] == HTTP_200_OK
     assert server_spans[1].attributes is not None
     assert "http.route" not in server_spans[1].attributes
     assert server_spans[1].attributes["http.status_code"] == HTTP_404_NOT_FOUND
+    assert server_spans[2].attributes is not None
+    assert "http.route" not in server_spans[2].attributes
 
 
 def test_litestar_opentelemetry_keeps_user_plugins(
