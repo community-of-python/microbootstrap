@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
 import typing
+import weakref
 
 import prometheus_client
 import typing_extensions
@@ -32,6 +33,9 @@ if typing.TYPE_CHECKING:
 
 
 StarletteT = typing.TypeVar("StarletteT", bound=Starlette)
+HTTP_METRICS_BY_REGISTRY: typing.Final[
+    weakref.WeakKeyDictionary[prometheus_client.CollectorRegistry, typing.Callable[..., None] | None]
+] = weakref.WeakKeyDictionary()
 
 
 class KwargsFastMCP(FastMCP[typing.Any]):
@@ -178,8 +182,6 @@ class FastMcpPrometheusInstrument(PrometheusInstrument[FastMcpPrometheusConfig])
 
         return application
 
-    _default_metrics: typing.Callable[..., None] | None = None
-
     def __instrument_http_app(self, http_application: StarletteT) -> StarletteT:
         # Same instrumentator as in the FastAPI bootstrapper: requests are counted by route template
         # (`handler="/mcp"`, `handler="/health/"`), unknown paths are grouped into `handler="none"`.
@@ -190,13 +192,14 @@ class FastMcpPrometheusInstrument(PrometheusInstrument[FastMcpPrometheusConfig])
             **self.instrument_config.prometheus_instrumentator_params,
         }
         # `metrics.default()` registers its collectors on creation and returns None on a duplicate, so a second
-        # `http_app()` would get an instrumentator without metrics. The closure is built once and shared instead.
-        if self._default_metrics is None:
-            self._default_metrics = instrumentator_metrics.default(
+        # `http_app()` or a second bootstrap would get an instrumentator without metrics. The closure is built
+        # once per registry and shared instead.
+        if registry not in HTTP_METRICS_BY_REGISTRY:
+            HTTP_METRICS_BY_REGISTRY[registry] = instrumentator_metrics.default(
                 registry=registry,
                 custom_labels=self.instrument_config.prometheus_custom_labels,
             )
-        Instrumentator(**instrumentator_params).add(self._default_metrics).instrument(
+        Instrumentator(**instrumentator_params).add(HTTP_METRICS_BY_REGISTRY[registry]).instrument(
             http_application, **self.instrument_config.prometheus_instrument_params
         )
         return http_application

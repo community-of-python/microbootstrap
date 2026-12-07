@@ -285,6 +285,41 @@ async def test_fastmcp_prometheus_counts_tool_calls() -> None:
     )
 
 
+async def test_fastmcp_prometheus_counts_every_bootstrap_on_one_registry() -> None:
+    test_health_path: typing.Final = "/test-health/"
+    metrics_registry: typing.Final = prometheus_client.CollectorRegistry()
+
+    # A second bootstrap on the same registry (e.g. a test building the app twice) must neither fail
+    # with a duplicate timeseries nor silently stop counting
+    for _ in range(2):
+        application = (
+            FastMcpBootstrapper(FastMcpSettings())
+            .configure_instrument(FastMcpPrometheusConfig(prometheus_registry=metrics_registry))
+            .configure_instrument(HealthChecksConfig(health_checks_path=test_health_path))
+            .bootstrap()
+        )
+
+        @application.tool
+        def echo(text: str) -> str:
+            return text
+
+        with TestClient(application.http_app()) as client:
+            assert client.get(test_health_path).status_code == status.HTTP_200_OK
+        async with Client(application) as mcp_client:
+            await mcp_client.call_tool("echo", {"text": "hi"})
+
+    assert (
+        metrics_registry.get_sample_value(
+            "http_requests_total",
+            {"method": "GET", "status": "2xx", "handler": test_health_path},
+        )
+        == 2  # noqa: PLR2004
+    )
+    assert (
+        metrics_registry.get_sample_value("fastmcp_tool_calls_total", {"tool": "echo", "status": "success"}) == 2  # noqa: PLR2004
+    )
+
+
 def test_fastmcp_prometheus_tool_metrics_can_be_disabled() -> None:
     application: typing.Final = (
         FastMcpBootstrapper(FastMcpSettings())
