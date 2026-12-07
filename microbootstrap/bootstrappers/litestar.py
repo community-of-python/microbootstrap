@@ -108,6 +108,13 @@ class LitestarBootstrapper(
     def exception_response(
         self, request: litestar.Request[typing.Any, typing.Any, typing.Any], exc: Exception
     ) -> litestar.Response[typing.Any]:
+        if not isinstance(exc, HTTPException):
+            # Without microbootstrap, Litestar sends such exceptions to the status 500 handler, if one is configured.
+            server_error_handler = request.route_handler.resolve_exception_handlers().get(
+                http.HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            if server_error_handler is not None and server_error_handler != self.exception_response:
+                return server_error_handler(request, exc)
         status_code = exc.status_code if isinstance(exc, HTTPException) else http.HTTPStatus.INTERNAL_SERVER_ERROR
         if status_code == http.HTTPStatus.INTERNAL_SERVER_ERROR and request.app.debug:
             return create_debug_response(request, exc)
@@ -142,9 +149,26 @@ class LitestarBootstrapper(
                 if isinstance(example, dict) and isinstance(example.get("status_code"), int):
                     example.setdefault("title", http_error_title(example["status_code"]))
 
+    @staticmethod
+    def _owns_error_status(exception_key: int | type[Exception], status_code: int) -> bool:
+        if isinstance(exception_key, int):
+            return exception_key == status_code
+        if issubclass(HTTPException, exception_key):
+            return True
+        return issubclass(exception_key, HTTPException) and exception_key.status_code == status_code
+
     @classmethod
-    def _title_operation(cls, operation: openapi.spec.Operation) -> None:
+    def _title_operation(
+        cls, operation: openapi.spec.Operation, custom_handler_keys: typing.Sequence[int | type[Exception]]
+    ) -> None:
         for code, response in (operation.responses or {}).items():
+            is_owned = (
+                any(cls._owns_error_status(key, int(code)) for key in custom_handler_keys)
+                if str(code).isdigit()
+                else bool(custom_handler_keys)
+            )
+            if is_owned:
+                continue
             if str(code).startswith(("4", "5")) and isinstance(response, openapi.spec.OpenAPIResponse):
                 for media_type in (response.content or {}).values():
                     if isinstance(media_type.schema, openapi.spec.Schema):
@@ -161,17 +185,16 @@ class LitestarBootstrapper(
             if path_item is None:
                 continue
             for method, (handler, _) in route.route_handler_map.items():
-                # A custom handler can own any error schema on this route.
-                if any(
-                    value != self.exception_response
-                    and (isinstance(key, int) or issubclass(HTTPException, key) or issubclass(key, HTTPException))
-                    for key, value in handler.resolve_exception_handlers().items()
-                ):
-                    continue
                 operation = getattr(path_item, method.lower())
                 if operation is None:
                     continue
-                self._title_operation(operation)
+                # Custom handlers own the payloads and schemas of the status codes they handle.
+                custom_handler_keys = [
+                    key
+                    for key, value in handler.resolve_exception_handlers().items()
+                    if value != self.exception_response
+                ]
+                self._title_operation(operation, custom_handler_keys)
         return application
 
     @staticmethod
