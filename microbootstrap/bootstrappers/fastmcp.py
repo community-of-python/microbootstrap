@@ -1,4 +1,6 @@
 from __future__ import annotations
+import collections.abc
+import contextvars
 import re
 import typing
 import weakref
@@ -28,14 +30,73 @@ from microbootstrap.settings import FastMcpSettings
 
 if typing.TYPE_CHECKING:
     from fastmcp.server.http import StarletteWithLifespan
+    from prometheus_fastapi_instrumentator.metrics import Info
     from starlette.requests import Request
     from starlette.types import Scope
 
 
 StarletteT = typing.TypeVar("StarletteT", bound=Starlette)
+HTTP_METRICS_LABEL_VALUES: typing.Final[contextvars.ContextVar[collections.abc.Mapping[str, typing.Any]]] = (
+    contextvars.ContextVar("HTTP_METRICS_LABEL_VALUES")
+)
+
+
+class HttpMetricsLabelValues(collections.abc.Mapping[str, typing.Any]):
+    # `metrics.default()` reads the custom label values on every request, so the collectors shared by several
+    # applications on one registry get the values of the application that handles the request
+    def __init__(self, label_names: tuple[str, ...]) -> None:
+        self.label_names: typing.Final = label_names
+
+    def __getitem__(self, label_name: str) -> typing.Any:  # noqa: ANN401
+        return HTTP_METRICS_LABEL_VALUES.get()[label_name]
+
+    def __iter__(self) -> typing.Iterator[str]:
+        return iter(self.label_names)
+
+    def __len__(self) -> int:
+        return len(self.label_names)
+
+
+class FastMcpHttpMetrics(typing.NamedTuple):
+    label_names: tuple[str, ...]
+    instrumentation: typing.Callable[[Info], None] | None
+
+
+# `metrics.default()` registers its collectors on creation and returns None on a duplicate, so a second
+# `http_app()` or a second bootstrap would get an instrumentator without metrics. The collectors are created
+# once per registry and shared instead.
 HTTP_METRICS_BY_REGISTRY: typing.Final[
-    weakref.WeakKeyDictionary[prometheus_client.CollectorRegistry, typing.Callable[..., None] | None]
+    weakref.WeakKeyDictionary[prometheus_client.CollectorRegistry, FastMcpHttpMetrics]
 ] = weakref.WeakKeyDictionary()
+
+
+def build_http_metrics_instrumentation(
+    registry: prometheus_client.CollectorRegistry,
+    custom_labels: collections.abc.Mapping[str, typing.Any],
+) -> typing.Callable[[Info], None] | None:
+    label_names: typing.Final = tuple(custom_labels)
+    http_metrics = HTTP_METRICS_BY_REGISTRY.get(registry)
+    if http_metrics is None or http_metrics.label_names != label_names:
+        http_metrics = FastMcpHttpMetrics(
+            label_names=label_names,
+            instrumentation=instrumentator_metrics.default(
+                registry=registry,
+                custom_labels=HttpMetricsLabelValues(label_names),  # type: ignore[arg-type]
+            ),
+        )
+        HTTP_METRICS_BY_REGISTRY[registry] = http_metrics
+    shared_instrumentation: typing.Final = http_metrics.instrumentation
+    if shared_instrumentation is None:
+        return None
+
+    def instrumentation(info: Info) -> None:
+        token: typing.Final = HTTP_METRICS_LABEL_VALUES.set(custom_labels)
+        try:
+            shared_instrumentation(info)
+        finally:
+            HTTP_METRICS_LABEL_VALUES.reset(token)
+
+    return instrumentation
 
 
 class KwargsFastMCP(FastMCP[typing.Any]):
@@ -185,21 +246,16 @@ class FastMcpPrometheusInstrument(PrometheusInstrument[FastMcpPrometheusConfig])
     def __instrument_http_app(self, http_application: StarletteT) -> StarletteT:
         # Same instrumentator as in the FastAPI bootstrapper: requests are counted by route template
         # (`handler="/mcp"`, `handler="/health/"`), unknown paths are grouped into `handler="none"`.
-        registry: typing.Final = self.instrument_config.prometheus_registry or prometheus_client.REGISTRY
         instrumentator_params: typing.Final = {
             "excluded_handlers": [f"^{re.escape(self.instrument_config.prometheus_metrics_path)}$"],
-            "registry": registry,
+            "registry": self.instrument_config.prometheus_registry or prometheus_client.REGISTRY,
             **self.instrument_config.prometheus_instrumentator_params,
         }
-        # `metrics.default()` registers its collectors on creation and returns None on a duplicate, so a second
-        # `http_app()` or a second bootstrap would get an instrumentator without metrics. The closure is built
-        # once per registry and shared instead.
-        if registry not in HTTP_METRICS_BY_REGISTRY:
-            HTTP_METRICS_BY_REGISTRY[registry] = instrumentator_metrics.default(
-                registry=registry,
-                custom_labels=self.instrument_config.prometheus_custom_labels,
-            )
-        Instrumentator(**instrumentator_params).add(HTTP_METRICS_BY_REGISTRY[registry]).instrument(
+        http_metrics_instrumentation: typing.Final = build_http_metrics_instrumentation(
+            registry=instrumentator_params["registry"],
+            custom_labels=self.instrument_config.prometheus_custom_labels,
+        )
+        Instrumentator(**instrumentator_params).add(http_metrics_instrumentation).instrument(
             http_application, **self.instrument_config.prometheus_instrument_params
         )
         return http_application

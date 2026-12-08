@@ -320,6 +320,70 @@ async def test_fastmcp_prometheus_counts_every_bootstrap_on_one_registry() -> No
     )
 
 
+async def test_fastmcp_prometheus_keeps_custom_labels_of_every_bootstrap_on_one_registry() -> None:
+    test_health_path: typing.Final = "/test-health/"
+    metrics_registry: typing.Final = prometheus_client.CollectorRegistry()
+    teams: typing.Final = ("first", "second")
+
+    for team in teams:
+        application = (
+            FastMcpBootstrapper(FastMcpSettings())
+            .configure_instrument(
+                FastMcpPrometheusConfig(prometheus_registry=metrics_registry, prometheus_custom_labels={"team": team})
+            )
+            .configure_instrument(HealthChecksConfig(health_checks_path=test_health_path))
+            .bootstrap()
+        )
+
+        @application.tool
+        def echo(text: str) -> str:
+            return text
+
+        with TestClient(application.http_app()) as client:
+            assert client.get(test_health_path).status_code == status.HTTP_200_OK
+        async with Client(application) as mcp_client:
+            await mcp_client.call_tool("echo", {"text": "hi"})
+
+    for team in teams:
+        assert (
+            metrics_registry.get_sample_value(
+                "http_requests_total",
+                {"method": "GET", "status": "2xx", "handler": test_health_path, "team": team},
+            )
+            == 1
+        )
+        assert (
+            metrics_registry.get_sample_value(
+                "fastmcp_tool_calls_total", {"tool": "echo", "status": "success", "team": team}
+            )
+            == 1
+        )
+
+
+def test_fastmcp_prometheus_counts_requests_in_the_instrumentator_registry() -> None:
+    test_health_path: typing.Final = "/test-health/"
+    exposed_registry: typing.Final = prometheus_client.CollectorRegistry()
+    instrumentator_registry: typing.Final = prometheus_client.CollectorRegistry()
+    application: typing.Final = (
+        FastMcpBootstrapper(FastMcpSettings())
+        .configure_instrument(
+            FastMcpPrometheusConfig(
+                prometheus_registry=exposed_registry,
+                prometheus_instrumentator_params={"registry": instrumentator_registry},
+            )
+        )
+        .configure_instrument(HealthChecksConfig(health_checks_path=test_health_path))
+        .bootstrap()
+    )
+
+    with TestClient(application.http_app()) as client:
+        assert client.get(test_health_path).status_code == status.HTTP_200_OK
+
+    health_requests_labels: typing.Final = {"method": "GET", "status": "2xx", "handler": test_health_path}
+    assert instrumentator_registry.get_sample_value("http_requests_total", health_requests_labels) == 1
+    assert exposed_registry.get_sample_value("http_requests_total", health_requests_labels) is None
+
+
 def test_fastmcp_prometheus_tool_metrics_can_be_disabled() -> None:
     application: typing.Final = (
         FastMcpBootstrapper(FastMcpSettings())
