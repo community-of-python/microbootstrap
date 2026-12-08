@@ -1,11 +1,17 @@
 from __future__ import annotations
+import collections.abc
+import contextvars
+import re
 import typing
+import weakref
 
 import prometheus_client
 import typing_extensions
 from fastmcp import FastMCP
 from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
 from opentelemetry.util.http import ExcludeList, get_excluded_urls
+from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_fastapi_instrumentator import metrics as instrumentator_metrics
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Match, Mount, Route
@@ -18,17 +24,79 @@ from microbootstrap.instruments.logging_instrument import LoggingInstrument
 from microbootstrap.instruments.prometheus_instrument import FastMcpPrometheusConfig, PrometheusInstrument
 from microbootstrap.instruments.pyroscope_instrument import PyroscopeInstrument
 from microbootstrap.instruments.sentry_instrument import SentryInstrument
-from microbootstrap.middlewares.fastmcp import FastMcpLoggingMiddleware
+from microbootstrap.middlewares.fastmcp import FastMcpLoggingMiddleware, FastMcpPrometheusMiddleware
 from microbootstrap.settings import FastMcpSettings
 
 
 if typing.TYPE_CHECKING:
     from fastmcp.server.http import StarletteWithLifespan
+    from prometheus_fastapi_instrumentator.metrics import Info
     from starlette.requests import Request
     from starlette.types import Scope
 
 
 StarletteT = typing.TypeVar("StarletteT", bound=Starlette)
+HTTP_METRICS_LABEL_VALUES: typing.Final[contextvars.ContextVar[collections.abc.Mapping[str, typing.Any]]] = (
+    contextvars.ContextVar("HTTP_METRICS_LABEL_VALUES")
+)
+
+
+class HttpMetricsLabelValues(collections.abc.Mapping[str, typing.Any]):
+    # `metrics.default()` reads the custom label values on every request, so the collectors shared by several
+    # applications on one registry get the values of the application that handles the request
+    def __init__(self, label_names: tuple[str, ...]) -> None:
+        self.label_names: typing.Final = label_names
+
+    def __getitem__(self, label_name: str) -> typing.Any:  # noqa: ANN401
+        return HTTP_METRICS_LABEL_VALUES.get()[label_name]
+
+    def __iter__(self) -> typing.Iterator[str]:
+        return iter(self.label_names)
+
+    def __len__(self) -> int:
+        return len(self.label_names)
+
+
+class FastMcpHttpMetrics(typing.NamedTuple):
+    label_names: tuple[str, ...]
+    instrumentation: typing.Callable[[Info], None] | None
+
+
+# `metrics.default()` registers its collectors on creation and returns None on a duplicate, so a second
+# `http_app()` or a second bootstrap would get an instrumentator without metrics. The collectors are created
+# once per registry and shared instead.
+HTTP_METRICS_BY_REGISTRY: typing.Final[
+    weakref.WeakKeyDictionary[prometheus_client.CollectorRegistry, FastMcpHttpMetrics]
+] = weakref.WeakKeyDictionary()
+
+
+def build_http_metrics_instrumentation(
+    registry: prometheus_client.CollectorRegistry,
+    custom_labels: collections.abc.Mapping[str, typing.Any],
+) -> typing.Callable[[Info], None] | None:
+    label_names: typing.Final = tuple(custom_labels)
+    http_metrics = HTTP_METRICS_BY_REGISTRY.get(registry)
+    if http_metrics is None or http_metrics.label_names != label_names:
+        http_metrics = FastMcpHttpMetrics(
+            label_names=label_names,
+            instrumentation=instrumentator_metrics.default(
+                registry=registry,
+                custom_labels=HttpMetricsLabelValues(label_names),  # type: ignore[arg-type]
+            ),
+        )
+        HTTP_METRICS_BY_REGISTRY[registry] = http_metrics
+    shared_instrumentation: typing.Final = http_metrics.instrumentation
+    if shared_instrumentation is None:
+        return None
+
+    def instrumentation(info: Info) -> None:
+        token: typing.Final = HTTP_METRICS_LABEL_VALUES.set(custom_labels)
+        try:
+            shared_instrumentation(info)
+        finally:
+            HTTP_METRICS_LABEL_VALUES.reset(token)
+
+    return instrumentation
 
 
 class KwargsFastMCP(FastMCP[typing.Any]):
@@ -147,6 +215,16 @@ class FastMcpHealthChecksInstrument(HealthChecksInstrument):
 @FastMcpBootstrapper.use_instrument()
 class FastMcpPrometheusInstrument(PrometheusInstrument[FastMcpPrometheusConfig]):
     def bootstrap_after(self, application: FastMCP[typing.Any]) -> FastMCP[typing.Any]:  # type: ignore[override]
+        if isinstance(application, KwargsFastMCP):
+            application.add_http_application_postprocessor(self.__instrument_http_app)
+        if self.instrument_config.prometheus_tool_metrics:
+            application.add_middleware(
+                FastMcpPrometheusMiddleware(
+                    registry=self.instrument_config.prometheus_registry,
+                    custom_labels=self.instrument_config.prometheus_custom_labels,
+                )
+            )
+
         if not self.instrument_config.prometheus_register_route:
             return application
 
@@ -164,6 +242,23 @@ class FastMcpPrometheusInstrument(PrometheusInstrument[FastMcpPrometheusConfig])
             )
 
         return application
+
+    def __instrument_http_app(self, http_application: StarletteT) -> StarletteT:
+        # Same instrumentator as in the FastAPI bootstrapper: requests are counted by route template
+        # (`handler="/mcp"`, `handler="/health/"`), unknown paths are grouped into `handler="none"`.
+        instrumentator_params: typing.Final = {
+            "excluded_handlers": [f"^{re.escape(self.instrument_config.prometheus_metrics_path)}$"],
+            "registry": self.instrument_config.prometheus_registry or prometheus_client.REGISTRY,
+            **self.instrument_config.prometheus_instrumentator_params,
+        }
+        http_metrics_instrumentation: typing.Final = build_http_metrics_instrumentation(
+            registry=instrumentator_params["registry"],
+            custom_labels=self.instrument_config.prometheus_custom_labels,
+        )
+        Instrumentator(**instrumentator_params).add(http_metrics_instrumentation).instrument(
+            http_application, **self.instrument_config.prometheus_instrument_params
+        )
+        return http_application
 
     @classmethod
     def get_config_type(cls) -> type[FastMcpPrometheusConfig]:
