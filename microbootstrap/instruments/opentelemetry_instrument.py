@@ -214,6 +214,10 @@ class BaseOpentelemetryInstrument(Instrument[OpentelemetryConfigT]):
         ]
         return [*self.instrument_config.opentelemetry_exclude_urls, *anchored_paths]
 
+    def define_excluded_path_patterns(self) -> list[str]:
+        # Derived paths anchored for a bare application path, without the user regexes that are searched in the url
+        return [rf"^{re.escape(path.rstrip('/'))}(?:/|$)" for path in self.define_excluded_paths() if path.rstrip("/")]
+
     def is_ready(self) -> bool:
         return (
             bool(self.instrument_config.opentelemetry_endpoint)
