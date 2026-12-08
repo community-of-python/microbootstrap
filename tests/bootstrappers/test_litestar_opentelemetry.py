@@ -20,6 +20,7 @@ from microbootstrap import LitestarSettings
 from microbootstrap.bootstrappers.litestar import (
     LitestarBootstrapper,
     LitestarOpentelemetryInstrument,
+    LitestarOpentelemetryInstrumentationMiddleware,
     build_litestar_route_details_from_scope,
 )
 from microbootstrap.config.litestar import LitestarConfig
@@ -128,31 +129,17 @@ def test_litestar_opentelemetry_instrument_uses_litestar_plugin(
     opentelemetry_instrument: typing.Final = LitestarOpentelemetryInstrument(minimal_opentelemetry_config)
     opentelemetry_instrument.bootstrap()
 
-    bootstrap_result: typing.Final = opentelemetry_instrument.bootstrap_before()
+    application: typing.Final = litestar.Litestar(**opentelemetry_instrument.bootstrap_before())
 
-    assert "middleware" not in bootstrap_result
-    assert len(bootstrap_result["plugins"]) == 1
-    plugin: typing.Final = bootstrap_result["plugins"][0]
-    assert isinstance(plugin, OpenTelemetryPlugin)
-    assert plugin.config.tracer_provider is opentelemetry_instrument.tracer_provider
-    assert plugin.config.scope_span_details_extractor is build_litestar_route_details_from_scope
-    # User regexes stay verbatim, derived paths are anchored with an optional trailing slash
-    assert plugin.config.exclude == ["/internal.*", "^/metrics(?:/|$)", "^/health(?:/|$)"]
-
-
-def test_litestar_opentelemetry_instrument_passes_no_exclusions_when_nothing_is_derived(
-    minimal_opentelemetry_config: OpentelemetryConfig,
-) -> None:
-    minimal_opentelemetry_config.opentelemetry_exclude_urls = []
-    minimal_opentelemetry_config.prometheus_metrics_path = ""
-    minimal_opentelemetry_config.opentelemetry_generate_health_check_spans = True
-    opentelemetry_instrument: typing.Final = LitestarOpentelemetryInstrument(minimal_opentelemetry_config)
-    opentelemetry_instrument.bootstrap()
-
-    plugin: typing.Final = opentelemetry_instrument.bootstrap_before()["plugins"][0]
-
-    # An empty list must not be passed: Litestar would compile it into a pattern that matches every path
-    assert plugin.config.exclude is None
+    plugin: typing.Final = application.plugins.get(OpenTelemetryPlugin)
+    assert plugin.middleware.middleware is LitestarOpentelemetryInstrumentationMiddleware
+    config: typing.Final = plugin.middleware.kwargs["config"]
+    assert config.tracer_provider is opentelemetry_instrument.tracer_provider
+    assert config.scope_span_details_extractor is build_litestar_route_details_from_scope
+    # User regexes stay verbatim and are searched in the url, derived paths are anchored to the application path
+    assert config.excluded_urls == ["/internal.*"]
+    assert config.excluded_application_paths == ["^/metrics(?:/|$)", "^/health(?:/|$)"]
+    assert config.exclude is None
 
 
 @pytest.mark.parametrize(
@@ -246,7 +233,7 @@ def test_litestar_opentelemetry_http_metrics_use_path_template(
         meter_provider=MeterProvider(metric_readers=[metric_reader]),
     )
     application: typing.Final = litestar.Litestar(
-        route_handlers=[get_user, update_user], plugins=[OpenTelemetryPlugin(opentelemetry_config)]
+        route_handlers=[get_user, update_user], middleware=[opentelemetry_config.middleware]
     )
 
     with TestClient(app=application) as client:
@@ -437,3 +424,54 @@ def test_litestar_opentelemetry_custom_metrics_path_is_excluded(
         assert client.get("/custom-metrics").status_code == HTTP_200_OK
 
     assert server_span_names(span_exporter) == []
+
+
+def test_litestar_opentelemetry_excludes_absolute_url_patterns(
+    span_exporter: InMemorySpanExporter,
+    minimal_opentelemetry_config: OpentelemetryConfig,
+) -> None:
+    minimal_opentelemetry_config.opentelemetry_exclude_urls = [r"^http://testserver\.local/internal$"]
+
+    @litestar.get("/internal")
+    async def internal() -> None: ...
+
+    @litestar.get("/internal/details")
+    async def internal_details() -> None: ...
+
+    application: typing.Final = (
+        LitestarBootstrapper(LitestarSettings())
+        .configure_instrument(minimal_opentelemetry_config)
+        .configure_application(LitestarConfig(route_handlers=[internal, internal_details]))
+        .bootstrap()
+    )
+
+    with TestClient(app=application, base_url="http://testserver.local") as client:
+        assert client.get("/internal").status_code == HTTP_200_OK
+        assert client.get("/internal/details").status_code == HTTP_200_OK
+
+    assert server_span_names(span_exporter) == ["GET /internal/details"]
+
+
+def test_litestar_opentelemetry_excludes_derived_paths_under_root_path(
+    span_exporter: InMemorySpanExporter,
+    minimal_opentelemetry_config: OpentelemetryConfig,
+) -> None:
+    minimal_opentelemetry_config.prometheus_metrics_path = "/custom-metrics"
+    minimal_opentelemetry_config.opentelemetry_generate_health_check_spans = False
+
+    @litestar.get("/public")
+    async def public() -> None: ...
+
+    application: typing.Final = (
+        LitestarBootstrapper(LitestarSettings(prometheus_metrics_path="/custom-metrics"))
+        .configure_instrument(minimal_opentelemetry_config)
+        .configure_application(LitestarConfig(route_handlers=[public]))
+        .bootstrap()
+    )
+
+    with TestClient(app=application, root_path="/api") as client:
+        assert client.get("/api/custom-metrics").status_code == HTTP_200_OK
+        assert client.get("/api/health/").status_code == HTTP_200_OK
+        assert client.get("/api/public").status_code == HTTP_200_OK
+
+    assert server_span_names(span_exporter) == ["GET /public"]

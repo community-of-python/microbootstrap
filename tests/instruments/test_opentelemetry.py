@@ -217,10 +217,9 @@ def test_litestar_opentelemetry_bootstrap(
     opentelemetry_bootstrap_result: typing.Final = test_opentelemetry_instrument.bootstrap_before()
 
     assert opentelemetry_bootstrap_result
-    assert "plugins" in opentelemetry_bootstrap_result
-    assert isinstance(opentelemetry_bootstrap_result["plugins"], list)
-    assert len(opentelemetry_bootstrap_result["plugins"]) == 1
-    assert isinstance(opentelemetry_bootstrap_result["plugins"][0], OpenTelemetryPlugin)
+    assert len(opentelemetry_bootstrap_result["middleware"]) == 1
+    application: typing.Final = litestar.Litestar(**opentelemetry_bootstrap_result)
+    assert isinstance(application.plugins.get(OpenTelemetryPlugin), OpenTelemetryPlugin)
 
 
 def test_litestar_opentelemetry_teardown(
