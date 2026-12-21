@@ -556,6 +556,9 @@ For more information on in-memory logging, refer to [MemoryHandler](https://docs
 
 To utilize this feature, your application must be in non-debug mode, meaning `service_debug` should be set to `False`.
 
+In debug mode, Rich tracebacks include the exception and stack frames but omit local variables by default.
+Set `logging_debug_traceback_show_locals=True` to include them in both structlog and standard-library logs during debugging.
+
 ```python
 import logging
 
