@@ -6,6 +6,7 @@ from unittest import mock
 import fastapi
 import litestar
 import pytest
+import structlog
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient as FastAPITestClient
 from faststream.redis import RedisBroker, TestRedisBroker
@@ -23,6 +24,9 @@ from microbootstrap.config.faststream import FastStreamConfig
 from microbootstrap.config.litestar import LitestarConfig
 from microbootstrap.instruments.logging_instrument import LoggingInstrument, MemoryLoggerFactory
 from microbootstrap.settings import FastApiSettings, FastStreamSettings, LitestarSettings
+
+
+TRACEBACK_LOCAL_MARKER = "traceback-local-marker"
 
 
 def test_logging_is_ready(minimal_logging_config: LoggingConfig) -> None:
@@ -222,6 +226,41 @@ def test_fastapi_logging_bootstrap_ignores_health(
         test_client.get("/health")
 
     assert fill_log_mock.call_count == 0
+
+
+@pytest.mark.parametrize("logging_options", [{}, {"logging_debug_traceback_show_locals": True}])
+@pytest.mark.parametrize("use_stdlib", [False, True])
+def test_debug_traceback_locals(
+    logging_options: dict[str, bool],
+    use_stdlib: bool,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = structlog.get_config()
+    structlog.reset_defaults()
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    monkeypatch.setattr(logging.getLogger(), "level", logging.INFO)
+    instrument = LoggingInstrument(LoggingConfig(**logging_options))
+    logger = logging.getLogger(__name__) if use_stdlib else structlog.get_logger(__name__)
+
+    def fail_with_local(local_value: str) -> None:
+        if local_value:
+            raise RuntimeError("request failed")
+
+    try:
+        instrument.bootstrap()
+        try:
+            fail_with_local(TRACEBACK_LOCAL_MARKER)
+        except RuntimeError:
+            logger.exception("Handling failure")
+    finally:
+        structlog.configure(**config)
+
+    output = capsys.readouterr().out
+    assert "RuntimeError:" in output
+    assert "request failed" in output
+    assert "fail_with_local" in output
+    assert (TRACEBACK_LOCAL_MARKER in output) is bool(logging_options)
 
 
 class TestForeignLogs:

@@ -1,4 +1,6 @@
 from __future__ import annotations
+import copy
+import dataclasses
 import logging
 import logging.handlers
 import sys
@@ -142,6 +144,7 @@ class LoggingConfig(BaseInstrumentConfig):
     logging_log_level: int = logging.INFO
     logging_flush_level: int = logging.ERROR
     logging_buffer_capacity: int = 10
+    logging_debug_traceback_show_locals: bool = False
     logging_extra_processors: list[typing.Any] = pydantic.Field(default_factory=list)
     logging_unset_handlers: list[str] = pydantic.Field(
         default_factory=lambda: ["uvicorn", "uvicorn.access"],
@@ -180,11 +183,12 @@ class LoggingInstrument(Instrument[LoggingConfig]):
 
     def _configure_structlog_loggers(self) -> None:
         if self.instrument_config.service_debug:
+            processors = structlog.get_config()["processors"]
             structlog.configure(
                 processors=[
-                    *structlog.get_config()["processors"][:-1],
+                    *processors[:-1],
                     redirect_json_log_to_stdlib,  # ensure log is sent to Sentry
-                    structlog.get_config()["processors"][-1],
+                    self._configure_debug_renderer(processors[-1]),
                 ]
             )
             return
@@ -205,6 +209,26 @@ class LoggingInstrument(Instrument[LoggingConfig]):
             wrapper_class=structlog.stdlib.BoundLogger,
             cache_logger_on_first_use=True,
         )
+
+    def _configure_debug_renderer(self, renderer: structlog.typing.Processor) -> structlog.typing.Processor:
+        if not isinstance(renderer, structlog.dev.ConsoleRenderer):
+            return renderer
+
+        # structlog exposed the public property in 25.5.
+        has_public_formatter = hasattr(renderer, "exception_formatter")
+        formatter = renderer.exception_formatter if has_public_formatter else renderer._exception_formatter  # noqa: SLF001
+        if not isinstance(formatter, structlog.dev.RichTracebackFormatter):
+            return renderer
+
+        renderer = copy.copy(renderer)
+        formatter = dataclasses.replace(
+            formatter, show_locals=self.instrument_config.logging_debug_traceback_show_locals
+        )
+        if has_public_formatter:
+            renderer.exception_formatter = formatter
+        else:
+            renderer._exception_formatter = formatter  # noqa: SLF001
+        return renderer
 
     def _configure_foreign_loggers(self) -> None:
         root_logger: typing.Final = logging.getLogger()
