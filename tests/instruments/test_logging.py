@@ -230,14 +230,18 @@ def test_fastapi_logging_bootstrap_ignores_health(
 
 @pytest.mark.parametrize("logging_options", [{}, {"logging_debug_traceback_show_locals": True}])
 @pytest.mark.parametrize("use_stdlib", [False, True])
+@pytest.mark.parametrize("legacy_formatter", [False, True])
 def test_debug_traceback_locals(
     logging_options: dict[str, bool],
     use_stdlib: bool,
+    legacy_formatter: bool,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = structlog.get_config()
     structlog.reset_defaults()
+    if legacy_formatter:
+        monkeypatch.delattr(structlog.dev.ConsoleRenderer, "exception_formatter", raising=False)
     monkeypatch.setattr(logging.getLogger(), "handlers", [])
     monkeypatch.setattr(logging.getLogger(), "level", logging.INFO)
     instrument = LoggingInstrument(LoggingConfig(**logging_options))
@@ -261,6 +265,28 @@ def test_debug_traceback_locals(
     assert "request failed" in output
     assert "fail_with_local" in output
     assert (TRACEBACK_LOCAL_MARKER in output) is bool(logging_options)
+
+
+@pytest.mark.parametrize(
+    "renderer",
+    [
+        structlog.dev.ConsoleRenderer(exception_formatter=structlog.dev.plain_traceback),
+        structlog.processors.JSONRenderer(),
+    ],
+)
+def test_debug_logging_preserves_other_renderers(
+    renderer: structlog.typing.Processor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = structlog.get_config()
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    monkeypatch.setattr(logging.getLogger(), "level", logging.INFO)
+    structlog.configure(processors=[renderer])
+
+    try:
+        LoggingInstrument(LoggingConfig()).bootstrap()
+        assert structlog.get_config()["processors"][-1] is renderer
+    finally:
+        structlog.configure(**config)
 
 
 class TestForeignLogs:

@@ -268,7 +268,7 @@ class LitestarSwaggerInstrument(SwaggerInstrument):
             else (SwaggerRenderPlugin(),)
         )
 
-        all_swagger_params: typing.Final = {
+        all_swagger_params: typing.Final[dict[str, typing.Any]] = {
             "path": self.instrument_config.swagger_path,
             "title": self.instrument_config.service_name,
             "version": self.instrument_config.service_version,
