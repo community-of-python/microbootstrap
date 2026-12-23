@@ -2,6 +2,7 @@ from __future__ import annotations
 import dataclasses
 import http
 import json
+import re
 import typing
 
 import litestar
@@ -9,18 +10,14 @@ import pydantic
 import typing_extensions
 from litestar import openapi
 from litestar.config.cors import CORSConfig as LitestarCorsConfig
-from litestar.contrib.opentelemetry.config import (
-    OpenTelemetryConfig as LitestarOpentelemetryConfig,
-)
 from litestar.contrib.prometheus import PrometheusConfig, PrometheusController
 from litestar.exceptions import HTTPException
 from litestar.exceptions.responses import create_debug_response, create_exception_response
-from litestar.middleware import ASGIMiddleware
 from litestar.openapi.plugins import SwaggerRenderPlugin
+from litestar.plugins.opentelemetry import OpenTelemetryConfig, OpenTelemetryInstrumentationMiddleware
 from litestar.routes import HTTPRoute
-from litestar.types.asgi_types import ASGIApp, Scope
+from litestar.utils import normalize_path
 from litestar_offline_docs import generate_static_files_config
-from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
 from opentelemetry.util.http import ExcludeList, get_excluded_urls
 from sentry_sdk.integrations.litestar import LitestarIntegration
 
@@ -80,9 +77,7 @@ class AcceptVersionedOperation(openapi.spec.Operation):
 
 if typing.TYPE_CHECKING:
     from litestar.config.app import AppConfig
-    from litestar.contrib.opentelemetry import OpenTelemetryConfig
-    from litestar.types import ASGIApp, Scope
-    from litestar.types.asgi_types import Receive, Send
+    from litestar.types import ASGIApp, Receive, Scope, Send
 
 
 class LitestarBootstrapper(
@@ -413,59 +408,84 @@ def build_litestar_route_details_from_scope(
         A tuple of the span name and a dict of attrs.
 
     """
-    path_template: typing.Final = scope.get("path_template")
+    path_template = scope.get("path_template")
+    if path_template is None:
+        path_template = resolve_litestar_path_template(scope)
     method: typing.Final = str(scope.get("method", "HTTP")).strip()
-    if path_template is not None:
-        path_template_stripped: typing.Final = path_template.strip()
-        span_name: typing.Final = opentelemetry_instrument.build_span_name(method, path_template_stripped)
-        return span_name, {"http.route": path_template_stripped}
-
-    path: typing.Final = scope.get("path")
-    if path is not None:
-        path_stripped: typing.Final = path.strip()
-        return opentelemetry_instrument.build_span_name(method, path_stripped), {"http.route": path_stripped}
-    return method, {}
+    # Unmatched paths get only the method and no `http.route`: a raw path would let scanners explode span cardinality
+    if path_template is None:
+        return method, {}
+    path_template_stripped: typing.Final = path_template.strip()
+    return opentelemetry_instrument.build_span_name(method, path_template_stripped), {
+        "http.route": path_template_stripped
+    }
 
 
-class LitestarOpenTelemetryInstrumentationMiddleware(ASGIMiddleware):
-    def __init__(self, config: OpenTelemetryConfig, exclude_urls: typing.Sequence[str] = ()) -> None:
-        self.config = config
-        self.excluded_urls = opentelemetry_instrument.CombinedExcludeList(
-            ExcludeList(exclude_urls),
-            get_excluded_urls(self.config.exclude_urls_env_key),
+def resolve_litestar_path_template(scope: Scope) -> str | None:
+    # `OpenTelemetryPlugin` starts the span before routing, and the HTTP server metrics take their attributes
+    # at span start, so the template is looked up here the same way `ASGIRouter.__call__` does it.
+    application: typing.Final = scope.get("litestar_app")
+    if application is None:
+        return None
+    try:
+        *_, path_template = application.asgi_router.handle_routing(
+            path=build_litestar_application_path(scope), method=scope.get("method")
+        )
+    except Exception:  # noqa: BLE001
+        # 404/405, and a change of the router internals, fall back to a method-only span instead of failing requests
+        return None
+    return path_template
+
+
+def build_litestar_application_path(scope: Scope) -> str:
+    # The middleware runs before routing, so `scope["path"]` still carries the mount prefix from `root_path`
+    path = scope.get("path", "")
+    if root_path := scope.get("root_path", ""):
+        path = path.split(root_path, maxsplit=1)[-1]
+    return normalize_path(path)
+
+
+@dataclasses.dataclass
+class LitestarOpentelemetryConfig(OpenTelemetryConfig):
+    excluded_urls: list[str] = dataclasses.field(default_factory=list)
+    excluded_application_paths: list[str] = dataclasses.field(default_factory=list)
+
+
+class LitestarOpentelemetryInstrumentationMiddleware(OpenTelemetryInstrumentationMiddleware):
+    def __init__(self, app: ASGIApp, config: LitestarOpentelemetryConfig) -> None:
+        super().__init__(app=app, config=config)
+        # User regexes are searched in the full url like in the other bootstrappers, not in the bare path
+        self.open_telemetry_middleware.excluded_urls = opentelemetry_instrument.CombinedExcludeList(
+            ExcludeList(config.excluded_urls),
+            get_excluded_urls(config.exclude_urls_env_key),
+        )
+        self.excluded_application_path_pattern = (
+            re.compile("|".join(config.excluded_application_paths)) if config.excluded_application_paths else None
         )
 
-    def create_open_telemetry_middleware(self, app: ASGIApp) -> OpenTelemetryMiddleware:
-        return OpenTelemetryMiddleware(
-            app=app,
-            client_request_hook=self.config.client_request_hook_handler,
-            client_response_hook=self.config.client_response_hook_handler,
-            default_span_details=build_litestar_route_details_from_scope,
-            excluded_urls=self.excluded_urls,
-            meter=self.config.meter,
-            meter_provider=self.config.meter_provider,
-            server_request_hook=self.config.server_request_hook_handler,
-            tracer_provider=self.config.tracer_provider,
-        )
-
-    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-        await self.create_open_telemetry_middleware(next_app)(scope, receive, send)  # type: ignore[arg-type]
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.excluded_application_path_pattern and self.excluded_application_path_pattern.search(
+            build_litestar_application_path(scope)
+        ):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 @LitestarBootstrapper.use_instrument()
 class LitestarOpentelemetryInstrument(opentelemetry_instrument.OpentelemetryInstrument):
     def bootstrap_before(self) -> dict[str, typing.Any]:
-        return {
-            "middleware": [
-                LitestarOpenTelemetryInstrumentationMiddleware(
-                    LitestarOpentelemetryConfig(
-                        tracer_provider=self.tracer_provider,
-                        middleware_class=LitestarOpenTelemetryInstrumentationMiddleware,  # type: ignore[arg-type]
-                    ),
-                    exclude_urls=self.define_exclude_urls(),
-                )
-            ]
-        }
+        # Litestar turns this middleware into its `OpenTelemetryPlugin`, which keeps the custom middleware class
+        return {"middleware": [self.build_litestar_opentelemetry_config().middleware]}
+
+    def build_litestar_opentelemetry_config(self) -> LitestarOpentelemetryConfig:
+        return LitestarOpentelemetryConfig(
+            tracer_provider=self.tracer_provider,
+            scope_span_details_extractor=build_litestar_route_details_from_scope,
+            middleware_class=LitestarOpentelemetryInstrumentationMiddleware,
+            excluded_urls=self.instrument_config.opentelemetry_exclude_urls,
+            excluded_application_paths=self.define_excluded_path_patterns(),
+        )
 
 
 @LitestarBootstrapper.use_instrument()
